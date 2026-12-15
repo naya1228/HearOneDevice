@@ -42,6 +42,9 @@ async fn encode_loop(
                     enc = codec::encoder(codec);
                     println!("[encode] 코덱 변경: {} {}", codec.id(), codec.name());
                 }
+                if tx.receiver_count() == 0 {
+                    continue;
+                }
                 for data in enc.encode(&chunk) {
                     if !data.is_empty() {
                         let _ = tx.send(Arc::new(Encoded { codec, data }));

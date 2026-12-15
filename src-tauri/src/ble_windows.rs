@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{oneshot, watch, Notify};
 use tokio::task::{AbortHandle, JoinSet};
 use windows::core::{Ref, GUID};
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
@@ -24,7 +24,26 @@ const AUDIO_CHAR_UUID: GUID = GUID::from_u128(0x5e7a0002_3c1b_4f6e_9d2a_7b1c0e5a
 const ADVERTISE_WAIT: Duration = Duration::from_secs(2);
 const ADVERTISE_POLL: Duration = Duration::from_millis(20);
 
-type Inboxes = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Vec<u8>>>>>;
+type Inboxes = Arc<Mutex<HashMap<String, (u64, oneshot::Sender<Vec<u8>>)>>>;
+
+struct InboxGuard {
+    inboxes: Inboxes,
+    name: String,
+    id: u64,
+}
+
+impl Drop for InboxGuard {
+    fn drop(&mut self) {
+        remove_inbox(&self.inboxes, &self.name, self.id);
+    }
+}
+
+fn remove_inbox(inboxes: &Inboxes, name: &str, id: u64) {
+    let mut map = inboxes.lock().unwrap_or_else(|e| e.into_inner());
+    if map.get(name).is_some_and(|(cur, _)| *cur == id) {
+        map.remove(name);
+    }
+}
 
 pub struct BleServer {
     provider: GattServiceProvider,
@@ -105,15 +124,16 @@ pub async fn start(encoded: EncodedTx, key: Key) -> Result<BleServer, String> {
     let ch = characteristic.clone();
     let accept_task = tokio::spawn(async move {
         let mut set = JoinSet::new();
-        let mut active: HashMap<String, AbortHandle> = HashMap::new();
+        let mut active: HashMap<String, (u64, AbortHandle)> = HashMap::new();
+        let mut next_id: u64 = 0;
         loop {
             while set.try_join_next().is_some() {}
             let now = subscribed_clients(&ch);
-            active.retain(|name, task| {
-                let keep = now.contains_key(name) && !task.is_finished();
+            active.retain(|name, (id, task)| {
+                let keep = now.contains_key(name);
                 if !keep {
                     task.abort();
-                    inboxes.lock().unwrap().remove(name);
+                    remove_inbox(&inboxes, name, *id);
                 }
                 keep
             });
@@ -123,19 +143,31 @@ pub async fn start(encoded: EncodedTx, key: Key) -> Result<BleServer, String> {
                 }
                 let max = client.MaxNotificationSize().map_or(MIN_PACKET, usize::from);
                 println!("[ble] 구독 시작: {name} (최대 패킷 {max}B)");
-                let (inbox_tx, inbox_rx) = mpsc::unbounded_channel();
-                inboxes.lock().unwrap().insert(name.clone(), inbox_tx);
-                let task = set.spawn(listener::serve(
-                    Listener { ch: ch.clone(), client },
-                    name.clone(),
-                    max,
-                    key,
-                    inbox_rx,
-                    encoded.clone(),
-                    stop_rx.clone(),
-                    count.clone(),
-                ));
-                active.insert(name, task);
+                next_id = next_id.wrapping_add(1);
+                let conn_id = next_id;
+                let (inbox_tx, inbox_rx) = oneshot::channel();
+                inboxes.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone(), (conn_id, inbox_tx));
+                let guard = InboxGuard { inboxes: inboxes.clone(), name: name.clone(), id: conn_id };
+                let ch = ch.clone();
+                let encoded = encoded.clone();
+                let stop_rx = stop_rx.clone();
+                let count = count.clone();
+                let peer = name.clone();
+                let task = set.spawn(async move {
+                    let _guard = guard;
+                    listener::serve(
+                        Listener { ch, client },
+                        peer,
+                        max,
+                        key,
+                        inbox_rx,
+                        encoded,
+                        stop_rx,
+                        count,
+                    )
+                    .await;
+                });
+                active.insert(name, (conn_id, task));
             }
             changed.notified().await;
         }
@@ -154,7 +186,8 @@ fn on_write(args: &GattWriteRequestedEventArgs, routes: &Inboxes) -> windows::co
         if request.Option()? == GattWriteOption::WriteWithResponse {
             request.Respond()?;
         }
-        if let Some(inbox) = routes.lock().unwrap().get(&name) {
+        let tx = routes.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
+        if let Some((_, inbox)) = tx {
             let _ = inbox.send(value);
         }
         Ok(())

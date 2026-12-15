@@ -17,13 +17,28 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 pub const SERVICE_UUID: Uuid = Uuid::from_u128(0x5e7a0001_3c1b_4f6e_9d2a_7b1c0e5a9f10);
 pub const AUDIO_CHAR_UUID: Uuid = Uuid::from_u128(0x5e7a0002_3c1b_4f6e_9d2a_7b1c0e5a9f10);
 
-type Inboxes = Arc<Mutex<HashMap<Address, mpsc::UnboundedSender<Vec<u8>>>>>;
+type Inboxes = Arc<Mutex<HashMap<Address, (u64, oneshot::Sender<Vec<u8>>)>>>;
+
+struct InboxGuard {
+    inboxes: Inboxes,
+    addr: Address,
+    id: u64,
+}
+
+impl Drop for InboxGuard {
+    fn drop(&mut self) {
+        let mut map = self.inboxes.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&self.addr).is_some_and(|(id, _)| *id == self.id) {
+            map.remove(&self.addr);
+        }
+    }
+}
 
 pub struct BleServer {
     _adv: AdvertisementHandle,
@@ -70,7 +85,8 @@ pub async fn start(encoded: EncodedTx, key: Key) -> Result<BleServer, String> {
     let inboxes: Inboxes = Arc::default();
     let routes = inboxes.clone();
     let on_write = move |value: Vec<u8>, req: bluer::gatt::local::CharacteristicWriteRequest| {
-        if let Some(inbox) = routes.lock().unwrap().get(&req.device_address) {
+        let tx = routes.lock().unwrap_or_else(|e| e.into_inner()).remove(&req.device_address);
+        if let Some((_, inbox)) = tx {
             let _ = inbox.send(value);
         }
         async { Ok(()) }.boxed()
@@ -109,18 +125,21 @@ pub async fn start(encoded: EncodedTx, key: Key) -> Result<BleServer, String> {
     let (stop_tx, stop_rx) = watch::channel(false);
     let accept_task = tokio::spawn(async move {
         let mut set = JoinSet::new();
+        let mut next_id: u64 = 0;
         let mut char_control = Box::pin(char_control);
         while let Some(evt) = char_control.next().await {
+            while set.try_join_next().is_some() {}
             if let CharacteristicControlEvent::Notify(writer) = evt {
                 let addr = writer.device_address();
                 println!("[ble] 구독 시작: {addr} (MTU {})", writer.mtu());
-                let (inbox_tx, inbox_rx) = mpsc::unbounded_channel();
-                inboxes.lock().unwrap().insert(addr, inbox_tx);
+                next_id = next_id.wrapping_add(1);
+                let (inbox_tx, inbox_rx) = oneshot::channel();
+                inboxes.lock().unwrap_or_else(|e| e.into_inner()).insert(addr, (next_id, inbox_tx));
                 set.spawn(listener_loop(
                     writer,
                     key,
                     inbox_rx,
-                    inboxes.clone(),
+                    InboxGuard { inboxes: inboxes.clone(), addr, id: next_id },
                     encoded.clone(),
                     stop_rx.clone(),
                     count.clone(),
@@ -136,8 +155,8 @@ pub async fn start(encoded: EncodedTx, key: Key) -> Result<BleServer, String> {
 async fn listener_loop(
     writer: CharacteristicWriter,
     key: Key,
-    inbox: mpsc::UnboundedReceiver<Vec<u8>>,
-    inboxes: Inboxes,
+    inbox: oneshot::Receiver<Vec<u8>>,
+    _inbox_guard: InboxGuard,
     encoded: EncodedTx,
     stop: watch::Receiver<bool>,
     count: Arc<AtomicUsize>,
@@ -145,7 +164,6 @@ async fn listener_loop(
     let addr = writer.device_address();
     let max = writer.mtu().saturating_sub(ATT_HEADER_LEN);
     listener::serve(Notifier(writer), addr.to_string(), max, key, inbox, encoded, stop, count).await;
-    inboxes.lock().unwrap().remove(&addr);
 }
 
 struct Notifier(CharacteristicWriter);

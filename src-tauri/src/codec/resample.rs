@@ -16,6 +16,9 @@ impl Resampler {
     }
 
     pub fn process(&mut self, chunk: &AudioChunk) -> Vec<f32> {
+        if chunk.sample_rate == 0 || chunk.samples.is_empty() {
+            return Vec::new();
+        }
         if chunk.sample_rate != self.in_rate {
             self.in_rate = chunk.sample_rate;
             self.pending_samples.clear();
@@ -23,6 +26,10 @@ impl Resampler {
         }
         let ch = chunk.channels.max(1) as usize;
         let oc = self.out_channels;
+        if chunk.sample_rate == self.out_rate && ch == oc && self.pending_samples.is_empty() {
+            let full_len = (chunk.samples.len() / oc) * oc;
+            return chunk.samples[..full_len].iter().map(|&s| s.clamp(-1.0, 1.0)).collect();
+        }
         for f in chunk.samples.chunks_exact(ch) {
             if oc == 1 {
                 self.pending_samples.push(f.iter().sum::<f32>() / ch as f32);
@@ -80,5 +87,12 @@ mod tests {
         let mut r = Resampler::new(48000, 2);
         let c = AudioChunk { sample_rate: 48000, channels: 2, samples: [0.5, -0.5].repeat(10) };
         assert_eq!(r.process(&c), [0.5, -0.5].repeat(10));
+    }
+
+    #[test]
+    fn zero_rate_or_empty_returns_empty() {
+        let mut r = Resampler::new(48000, 2);
+        assert!(r.process(&chunk(0, 10)).is_empty());
+        assert!(r.process(&chunk(48000, 0)).is_empty());
     }
 }

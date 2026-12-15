@@ -28,12 +28,16 @@ impl Encoder for OpusEncoder {
         self.pending_samples.extend(self.resampler.process(chunk));
         let need = FRAME_LEN * 2;
         let mut frames = Vec::new();
-        while self.pending_samples.len() >= need {
-            match self.enc.encode_vec_float(&self.pending_samples[..need], MAX_FRAME_BYTES) {
+        let mut offset = 0;
+        while self.pending_samples.len() - offset >= need {
+            match self.enc.encode_vec_float(&self.pending_samples[offset..offset + need], MAX_FRAME_BYTES) {
                 Ok(f) => frames.push(f),
                 Err(e) => println!("[opus] 인코딩 실패: {e}"),
             }
-            self.pending_samples.drain(..need);
+            offset += need;
+        }
+        if offset > 0 {
+            self.pending_samples.drain(..offset);
         }
         frames
     }

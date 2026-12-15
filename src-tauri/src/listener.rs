@@ -8,7 +8,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 
 pub const ATT_HEADER_LEN: usize = 3;
 pub const MIN_PACKET: usize = 20;
@@ -26,7 +26,7 @@ pub async fn serve(
     name: String,
     max_packet: usize,
     key: Key,
-    inbox: mpsc::UnboundedReceiver<Vec<u8>>,
+    inbox: oneshot::Receiver<Vec<u8>>,
     encoded: EncodedTx,
     stop: watch::Receiver<bool>,
     count: Arc<AtomicUsize>,
@@ -69,15 +69,15 @@ async fn authenticate(
     packetizer: &mut Packetizer,
     name: &str,
     key: Key,
-    mut inbox: mpsc::UnboundedReceiver<Vec<u8>>,
+    inbox: oneshot::Receiver<Vec<u8>>,
 ) -> bool {
     let hs = Handshake::new(key);
     if let Err(e) = link.send(&packetizer.control_with(CONTROL_CHALLENGE, hs.challenge())).await {
         println!("[ble] {name} 연결 끊김: {e}");
         return false;
     }
-    let passed = match tokio::time::timeout(REPLY_TIMEOUT, inbox.recv()).await {
-        Ok(Some(reply)) => hs.verify(&reply),
+    let passed = match tokio::time::timeout(REPLY_TIMEOUT, inbox).await {
+        Ok(Ok(reply)) => hs.verify(&reply),
         _ => None,
     };
     let Some(passed) = passed else {
@@ -138,6 +138,8 @@ mod tests {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
 
+    use tokio::sync::mpsc;
+
     const KEY: Key = [7; 32];
 
     struct FakePhone(mpsc::UnboundedSender<Vec<u8>>);
@@ -150,7 +152,7 @@ mod tests {
 
     struct Pc {
         sent: mpsc::UnboundedReceiver<Vec<u8>>,
-        reply: mpsc::UnboundedSender<Vec<u8>>,
+        reply: Option<oneshot::Sender<Vec<u8>>>,
         encoded: EncodedTx,
         stop: watch::Sender<bool>,
         count: Arc<AtomicUsize>,
@@ -159,7 +161,7 @@ mod tests {
 
     fn start_pc() -> Pc {
         let (sent_tx, sent) = mpsc::unbounded_channel();
-        let (reply, inbox) = mpsc::unbounded_channel();
+        let (reply, inbox) = oneshot::channel();
         let (encoded, _) = broadcast::channel(8);
         let (stop, stop_rx) = watch::channel(false);
         let count = Arc::new(AtomicUsize::new(0));
@@ -173,7 +175,7 @@ mod tests {
             stop_rx,
             count.clone(),
         ));
-        Pc { sent, reply, encoded, stop, count, task }
+        Pc { sent, reply: Some(reply), encoded, stop, count, task }
     }
 
     fn hmac(key: &Key, parts: &[&[u8]]) -> Vec<u8> {
@@ -205,7 +207,7 @@ mod tests {
         let mut reply = vec![1, 1];
         reply.extend_from_slice(&f);
         reply.extend(hmac(key, &[b"hearone-phone", &p, &f]));
-        pc.reply.send(reply).unwrap();
+        pc.reply.take().unwrap().send(reply).unwrap();
         (f, p)
     }
 
