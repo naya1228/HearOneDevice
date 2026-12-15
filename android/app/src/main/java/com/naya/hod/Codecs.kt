@@ -43,46 +43,59 @@ object Codecs {
         private var ptsUs = 0L
 
         init {
-            val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, sampleRate, channels)
-            format.setByteBuffer("csd-0", opusHead())
-            format.setByteBuffer("csd-1", nanos(PRE_SKIP_NS))
-            format.setByteBuffer("csd-2", nanos(PRE_ROLL_NS))
-            codec.configure(format, null, null, 0)
-            codec.start()
+            try {
+                val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, sampleRate, channels)
+                format.setByteBuffer("csd-0", opusHead())
+                format.setByteBuffer("csd-1", nanos(PRE_SKIP_NS))
+                format.setByteBuffer("csd-2", nanos(PRE_ROLL_NS))
+                codec.configure(format, null, null, 0)
+                codec.start()
+            } catch (t: Throwable) {
+                runCatching { codec.release() }
+                throw t
+            }
         }
 
         override fun decode(data: ByteArray, offset: Int): ShortArray {
-            val inIndex = codec.dequeueInputBuffer(INPUT_WAIT_US)
-            if (inIndex >= 0) {
-                val len = data.size - offset
-                codec.getInputBuffer(inIndex)!!.apply { clear(); put(data, offset, len) }
-                codec.queueInputBuffer(inIndex, 0, len, ptsUs, 0)
-                ptsUs += FRAME_US
-            }
-            var out = ShortArray(0)
-            var wait = FIRST_OUTPUT_WAIT_US
-            while (true) {
-                val outIndex = codec.dequeueOutputBuffer(info, wait)
-                wait = 0
-                when {
-                    outIndex >= 0 -> {
-                        val buf = codec.getOutputBuffer(outIndex)!!
-                        buf.position(info.offset).limit(info.offset + info.size)
-                        val pcm = ShortArray(info.size / 2)
-                        buf.order(ByteOrder.nativeOrder()).asShortBuffer().get(pcm)
-                        codec.releaseOutputBuffer(outIndex, false)
-                        out += pcm
-                    }
-                    outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val f = codec.outputFormat
-                        val rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                        val ch = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                        if (rate != sampleRate || ch != channels) Log.w("HOD", "Opus 출력 형식이 예상과 다름: ${rate}Hz ${ch}ch")
-                    }
-                    else -> break
+            return try {
+                val inIndex = codec.dequeueInputBuffer(INPUT_WAIT_US)
+                if (inIndex >= 0) {
+                    val len = data.size - offset
+                    codec.getInputBuffer(inIndex)!!.apply { clear(); put(data, offset, len) }
+                    codec.queueInputBuffer(inIndex, 0, len, ptsUs, 0)
+                    ptsUs += FRAME_US
                 }
+                var out = ShortArray(0)
+                var wait = FIRST_OUTPUT_WAIT_US
+                while (true) {
+                    val outIndex = codec.dequeueOutputBuffer(info, wait)
+                    wait = 0
+                    when {
+                        outIndex >= 0 -> {
+                            val buf = codec.getOutputBuffer(outIndex)!!
+                            buf.position(info.offset).limit(info.offset + info.size)
+                            val pcm = ShortArray(info.size / 2)
+                            buf.order(ByteOrder.nativeOrder()).asShortBuffer().get(pcm)
+                            codec.releaseOutputBuffer(outIndex, false)
+                            out += pcm
+                        }
+                        outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val f = codec.outputFormat
+                            val rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            val ch = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                            if (rate != sampleRate || ch != channels) Log.w("HOD", "Opus 출력 형식이 예상과 다름: ${rate}Hz ${ch}ch")
+                        }
+                        else -> break
+                    }
+                }
+                out
+            } catch (e: MediaCodec.CodecException) {
+                Log.e("HOD", "Opus 디코드 실패", e)
+                ShortArray(0)
+            } catch (e: IllegalStateException) {
+                Log.e("HOD", "Opus 디코더 상태 오류", e)
+                ShortArray(0)
             }
-            return out
         }
 
         override fun close() {

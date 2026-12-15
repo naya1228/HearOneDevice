@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Build
 import org.json.JSONObject
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
@@ -19,30 +20,47 @@ object Updater {
 
     class Release(val version: String, val apkUrl: String)
 
+    @Volatile private var checked = false
+    @Volatile private var cached: Release? = null
+
     fun check(ctx: Context, onResult: (Release?) -> Unit) {
-        val current = ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: return onResult(null)
+        if (checked) {
+            onResult(cached)
+            return
+        }
+        val app = ctx.applicationContext
+        val current = app.packageManager.getPackageInfo(app.packageName, 0).versionName ?: return onResult(null)
         thread {
-            onResult(runCatching {
-                val json = JSONObject(get(LATEST).bufferedReader().use { it.readText() })
+            val found = runCatching {
+                val body = withConnection(LATEST) { it.bufferedReader().use { r -> r.readText() } }
+                val json = JSONObject(body)
                 val version = json.getString("tag_name").removePrefix("v")
                 val assets = json.getJSONArray("assets")
                 val apk = (0 until assets.length()).map { assets.getJSONObject(it) }
                     .firstOrNull { it.getString("name").endsWith(".apk") }
                     ?: return@runCatching null
-                if (newer(version, current)) Release(version, apk.getString("browser_download_url")) else null
-            }.getOrNull())
+                val url = apk.getString("browser_download_url")
+                if (newer(version, current) && isHttpsUrl(url)) Release(version, url) else null
+            }.getOrNull()
+            cached = found
+            checked = true
+            onResult(found)
         }
     }
 
     fun install(ctx: Context, release: Release, onError: (String) -> Unit) {
         val app = ctx.applicationContext
         thread {
+            var sessionId: Int? = null
+            var committed = false
+            val installer = app.packageManager.packageInstaller
             runCatching {
-                val installer = app.packageManager.packageInstaller
+                require(isHttpsUrl(release.apkUrl)) { "HTTPS 주소만 허용됩니다" }
                 val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
                 val id = installer.createSession(params)
+                sessionId = id
                 installer.openSession(id).use { session ->
-                    get(release.apkUrl).use { input ->
+                    withConnection(release.apkUrl) { input ->
                         session.openWrite("app.apk", 0, -1).use { out ->
                             input.copyTo(out)
                             session.fsync(out)
@@ -52,16 +70,32 @@ object Updater {
                         (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
                     val result = PendingIntent.getBroadcast(app, 0, Intent(app, UpdateReceiver::class.java), flags)
                     session.commit(result.intentSender)
+                    committed = true
                 }
-            }.onFailure { onError(it.message ?: it.toString()) }
+            }.onFailure { err ->
+                if (!committed) sessionId?.let { runCatching { installer.abandonSession(it) } }
+                onError(err.message ?: err.toString())
+            }
         }
     }
 
-    private fun get(url: String) = (URL(url).openConnection() as HttpURLConnection).run {
-        connectTimeout = CONNECT_TIMEOUT_MS
-        readTimeout = READ_TIMEOUT_MS
-        if (responseCode !in 200..299) throw IllegalStateException("HTTP $responseCode")
-        inputStream
+    fun isHttpsUrl(url: String): Boolean = url.startsWith("https://", ignoreCase = true)
+
+    private fun <T> withConnection(url: String, block: (InputStream) -> T): T {
+        require(isHttpsUrl(url)) { "HTTPS 주소만 허용됩니다" }
+        val conn = URL(url).openConnection() as HttpURLConnection
+        return try {
+            conn.connectTimeout = CONNECT_TIMEOUT_MS
+            conn.readTimeout = READ_TIMEOUT_MS
+            val code = conn.responseCode
+            if (code !in 200..299) throw IllegalStateException("HTTP $code")
+            if (!conn.url.protocol.equals("https", ignoreCase = true)) {
+                throw IllegalStateException("HTTPS가 아닌 주소로 이동함")
+            }
+            conn.inputStream.use(block)
+        } finally {
+            conn.disconnect()
+        }
     }
 
     fun newer(a: String, b: String): Boolean {

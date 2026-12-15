@@ -4,7 +4,9 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
+import android.view.WindowInsets
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -15,6 +17,7 @@ class HistoryActivity : Activity() {
 
     companion object {
         const val EXTRA_ID = "id"
+        private const val BASE_PADDING = 48
     }
 
     private lateinit var list: LinearLayout
@@ -23,9 +26,9 @@ class HistoryActivity : Activity() {
         super.onCreate(savedInstanceState)
         val dp = resources.displayMetrics.density
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        setContentView(LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 48, 48, 48)
+            setPadding(BASE_PADDING, BASE_PADDING, BASE_PADDING, BASE_PADDING)
             setBackgroundColor(Color.rgb(0x1F, 0x1F, 0x1E))
             addView(TextView(this@HistoryActivity).apply {
                 text = "PC 연결 기록"
@@ -39,7 +42,28 @@ class HistoryActivity : Activity() {
                 setPadding(0, 0, 0, (16 * dp).toInt())
             })
             addView(ScrollView(this@HistoryActivity).apply { addView(list) })
-        })
+            setOnApplyWindowInsetsListener { v, insets ->
+                if (Build.VERSION.SDK_INT >= 30) {
+                    val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                    v.setPadding(
+                        BASE_PADDING + bars.left,
+                        BASE_PADDING + bars.top,
+                        BASE_PADDING + bars.right,
+                        BASE_PADDING + bars.bottom,
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    v.setPadding(
+                        BASE_PADDING + insets.systemWindowInsetLeft,
+                        BASE_PADDING + insets.systemWindowInsetTop,
+                        BASE_PADDING + insets.systemWindowInsetRight,
+                        BASE_PADDING + insets.systemWindowInsetBottom,
+                    )
+                }
+                insets
+            }
+        }
+        setContentView(root)
         render()
     }
 

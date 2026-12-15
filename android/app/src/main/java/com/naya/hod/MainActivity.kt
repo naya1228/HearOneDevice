@@ -2,7 +2,7 @@ package com.naya.hod
 
 import android.Manifest
 import android.app.Activity
-import android.content.Context
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -10,21 +10,27 @@ import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import java.lang.ref.WeakReference
 
 // docs/FEATURES.md: 폰 화면
 class MainActivity : Activity() {
 
     companion object {
         private const val REQ_HISTORY = 1
+        private const val KEY_PENDING_ID = "pending_id"
+        private const val BASE_PADDING = 48
     }
 
+    private lateinit var visualizer: CircleVisualizer
     private lateinit var statusView: TextView
     private lateinit var statsView: TextView
     private lateinit var listenButton: Button
@@ -47,6 +53,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingId = savedInstanceState?.getString(KEY_PENDING_ID)
 
         val title = TextView(this).apply {
             text = "HearOneDevice"
@@ -63,6 +70,7 @@ class MainActivity : Activity() {
             setTextColor(Color.GRAY)
             setPadding(0, 16, 0, 48)
         }
+        visualizer = CircleVisualizer(this)
         val scanButton = Button(this).apply {
             text = "QR 스캔해서 연결"
             setOnClickListener { scanQr() }
@@ -85,15 +93,14 @@ class MainActivity : Activity() {
             setPadding(0, 16, 0, 0)
             gravity = Gravity.CENTER
         }
-        setContentView(LinearLayout(this).apply {
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(48, 48, 48, 48)
-            setBackgroundColor(Color.rgb(0x1F, 0x1F, 0x1E))
+            setPadding(BASE_PADDING, BASE_PADDING, BASE_PADDING, BASE_PADDING)
             addView(title)
             addView(hint)
             val size = (240 * resources.displayMetrics.density).toInt()
-            addView(CircleVisualizer(this@MainActivity), LinearLayout.LayoutParams(size, size).apply {
+            addView(visualizer, LinearLayout.LayoutParams(size, size).apply {
                 bottomMargin = (24 * resources.displayMetrics.density).toInt()
             })
             addView(scanButton)
@@ -111,10 +118,49 @@ class MainActivity : Activity() {
             ))
             addView(statusView)
             addView(statsView)
-        })
+        }
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(Color.rgb(0x1F, 0x1F, 0x1E))
+            addView(content)
+            setOnApplyWindowInsetsListener { _, insets ->
+                if (Build.VERSION.SDK_INT >= 30) {
+                    val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                    content.setPadding(
+                        BASE_PADDING + bars.left,
+                        BASE_PADDING + bars.top,
+                        BASE_PADDING + bars.right,
+                        BASE_PADDING + bars.bottom,
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    content.setPadding(
+                        BASE_PADDING + insets.systemWindowInsetLeft,
+                        BASE_PADDING + insets.systemWindowInsetTop,
+                        BASE_PADDING + insets.systemWindowInsetRight,
+                        BASE_PADDING + insets.systemWindowInsetBottom,
+                    )
+                }
+                insets
+            }
+        }
+        setContentView(scroll)
 
         handleLink(intent)
-        Updater.check(this) { release -> if (release != null) runOnUiThread { showUpdate(release) } }
+        val self = WeakReference(this)
+        Updater.check(this) { release ->
+            if (release == null) return@check
+            val act = self.get() ?: return@check
+            if (act.isFinishing || act.isDestroyed) return@check
+            act.runOnUiThread {
+                if (!act.isFinishing && !act.isDestroyed) act.showUpdate(release)
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingId?.let { outState.putString(KEY_PENDING_ID, it) }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -129,6 +175,7 @@ class MainActivity : Activity() {
         render(AudioService.status)
         renderStats(AudioService.stats)
         update?.let { showUpdate(it) }
+        visualizer.wake()
     }
 
     override fun onPause() {
@@ -145,10 +192,14 @@ class MainActivity : Activity() {
         updateButton.setOnClickListener {
             updateButton.isEnabled = false
             updateButton.text = "받는 중..."
+            val self = WeakReference(this)
             Updater.install(this, release) { error ->
-                runOnUiThread {
-                    render("업데이트를 받지 못했어요: $error")
-                    showUpdate(release)
+                val act = self.get() ?: return@install
+                if (act.isFinishing || act.isDestroyed) return@install
+                act.runOnUiThread {
+                    if (act.isFinishing || act.isDestroyed) return@runOnUiThread
+                    act.render("업데이트를 받지 못했어요: $error")
+                    act.showUpdate(release)
                 }
             }
         }
@@ -166,12 +217,37 @@ class MainActivity : Activity() {
         listenButton.visibility = if (AudioService.isRunning || last != null) View.VISIBLE else View.GONE
         historyButton.visibility = if (last != null) View.VISIBLE else View.GONE
         listenButton.text = if (AudioService.isRunning) "정지" else "마지막 PC(${last?.label})로 듣기"
+        if (AudioService.isRunning) visualizer.wake()
     }
 
     private fun handleLink(intent: Intent?) {
         val link = Protocol.parseLink(intent?.dataString) ?: return
         intent?.data = null
-        connectLink(link)
+        if (link.key == null) {
+            render("PC 앱이 옛 버전이에요. PC 앱을 업데이트해 주세요")
+            return
+        }
+        val existing = SavedPcs.find(this, link.id)
+        if (existing != null && existing.key == link.key) {
+            connectLink(link)
+            return
+        }
+        val title: String
+        val message: String
+        if (existing != null && existing.key.isNotEmpty()) {
+            title = "연결 열쇠 변경"
+            message = "이미 저장된 ${existing.label}의 열쇠가 다릅니다. 새 열쇠로 덮어쓰고 연결할까요?"
+        } else {
+            title = "새 PC 연결"
+            val label = link.name?.ifBlank { null } ?: "PC ${link.id}"
+            message = "${label}을(를) 추가하고 연결할까요?"
+        }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton("연결") { _, _ -> connectLink(link) }
+            .setNegativeButton("취소", null)
+            .show()
     }
 
     // docs/PROTOCOL.md: 찾기
@@ -233,8 +309,10 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, perms, results)
+        val id = pendingId
+        pendingId = null
         if (results.isNotEmpty() && results.all { it == PackageManager.PERMISSION_GRANTED }) {
-            pendingId?.let { connect(it) }
+            id?.let { connect(it) }
         } else {
             render("블루투스·알림 권한이 있어야 들을 수 있어요")
         }

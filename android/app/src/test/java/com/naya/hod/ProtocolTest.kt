@@ -39,6 +39,10 @@ class ProtocolTest {
             Protocol.parseLink("hearone://connect?id=00C0FFEE&key=$key&name=%EB%82%B4%20PC"),
         )
         assertEquals(
+            Protocol.Link("00c0ffee", key, "A+B PC"),
+            Protocol.parseLink("hearone://connect?id=00c0ffee&key=$key&name=A+B%20PC"),
+        )
+        assertEquals(
             Protocol.Link("00c0ffee", key, null),
             Protocol.parseLink("hearone://connect?id=00c0ffee&addr=98fe3e000001&key=$key"),
         )

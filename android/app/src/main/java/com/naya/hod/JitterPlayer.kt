@@ -20,6 +20,7 @@ class JitterPlayer(
     private var queuedSamples = 0
 
     @Volatile private var running = false
+    @Volatile private var activeTrack: AudioTrack? = null
     private var thread: Thread? = null
 
     @Volatile var underruns = 0; private set
@@ -43,11 +44,9 @@ class JitterPlayer(
 
     fun start() {
         if (running) return
-        running = true
-        underruns = 0
-        droppedMs = 0
         val mask = if (channels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
         val minBuf = AudioTrack.getMinBufferSize(rate, mask, AudioFormat.ENCODING_PCM_16BIT)
+        check(minBuf > 0) { "AudioTrack 최소 버퍼 오류: $minBuf" }
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -66,41 +65,54 @@ class JitterPlayer(
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
-        track.setBufferSizeInFrames(rate * TRACK_MS / 1000)
-        track.play()
+        try {
+            track.setBufferSizeInFrames(rate * TRACK_MS / 1000)
+            track.play()
+        } catch (t: Throwable) {
+            runCatching { track.release() }
+            throw t
+        }
+        running = true
+        underruns = 0
+        droppedMs = 0
+        activeTrack = track
         trackMs = track.bufferSizeInFrames * 1000 / rate
 
         thread = Thread({
             var primed = false
             var windowMinSamples = Int.MAX_VALUE
             var windowStart = System.nanoTime()
-            while (running) {
-                val chunk = synchronized(lock) {
-                    when {
-                        !primed && queuedSamples < prebufferSamples -> { lock.wait(WAIT_MS); null }
-                        queue.isEmpty() -> {
-                            primed = false
-                            underruns++
-                            lock.wait(WAIT_MS)
-                            null
-                        }
-                        else -> {
-                            primed = true
-                            windowMinSamples = minOf(windowMinSamples, queuedSamples)
-                            if (System.nanoTime() - windowStart > TRIM_WINDOW_NS) {
-                                if (windowMinSamples > targetSamples) trimLocked((windowMinSamples - targetSamples) / channels * channels)
-                                windowMinSamples = Int.MAX_VALUE
-                                windowStart = System.nanoTime()
+            try {
+                while (running) {
+                    val chunk = synchronized(lock) {
+                        when {
+                            !primed && queuedSamples < prebufferSamples -> { lock.wait(WAIT_MS); null }
+                            queue.isEmpty() -> {
+                                primed = false
+                                underruns++
+                                lock.wait(WAIT_MS)
+                                null
                             }
-                            queue.removeFirst().also { queuedSamples -= it.size }
+                            else -> {
+                                primed = true
+                                windowMinSamples = minOf(windowMinSamples, queuedSamples)
+                                if (System.nanoTime() - windowStart > TRIM_WINDOW_NS) {
+                                    if (windowMinSamples > targetSamples) trimLocked((windowMinSamples - targetSamples) / channels * channels)
+                                    windowMinSamples = Int.MAX_VALUE
+                                    windowStart = System.nanoTime()
+                                }
+                                queue.removeFirst().also { queuedSamples -= it.size }
+                            }
                         }
-                    }
-                } ?: continue
-                tap?.write(chunk, channels, rate)
-                track.write(chunk, 0, chunk.size)
+                    } ?: continue
+                    tap?.write(chunk, channels, rate)
+                    track.write(chunk, 0, chunk.size)
+                }
+            } finally {
+                activeTrack = null
+                runCatching { track.stop() }
+                runCatching { track.release() }
             }
-            track.stop()
-            track.release()
         }, "JitterPlayer").apply { start() }
     }
 
@@ -122,6 +134,10 @@ class JitterPlayer(
 
     fun stop() {
         running = false
+        runCatching {
+            activeTrack?.pause()
+            activeTrack?.flush()
+        }
         synchronized(lock) {
             queue.clear()
             queuedSamples = 0

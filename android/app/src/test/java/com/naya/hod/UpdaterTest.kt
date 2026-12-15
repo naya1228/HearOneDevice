@@ -19,4 +19,11 @@ class UpdaterTest {
         assertFalse(Updater.newer("0.4", "0.4.0"))
         assertFalse(Updater.newer("0.3.9", "0.4.0"))
     }
+
+    @Test
+    fun requiresHttpsDownloadUrl() {
+        assertTrue(Updater.isHttpsUrl("https://github.com/naya1228/HearOneDevice/releases/download/v0.4.4/app.apk"))
+        assertFalse(Updater.isHttpsUrl("http://github.com/naya1228/HearOneDevice/releases/download/v0.4.4/app.apk"))
+        assertFalse(Updater.isHttpsUrl("file:///tmp/app.apk"))
+    }
 }

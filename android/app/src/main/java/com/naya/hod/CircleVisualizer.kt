@@ -21,6 +21,8 @@ class CircleVisualizer(context: Context) : View(context) {
         const val MAX_LEN = 0.55f
         const val BAR_FILL = 0.55
         const val MIN_LEN_DP = 3
+        const val EPS = 0.001f
+        const val IDLE_POLL_MS = 100L
     }
 
     private val spectrum = Spectrum(FFT_SIZE, BARS)
@@ -32,12 +34,27 @@ class CircleVisualizer(context: Context) : View(context) {
         color = Color.rgb(0xFD, 0x60, 0x00)
         strokeCap = Paint.Cap.ROUND
     }
+    private val pollRunnable = Runnable { invalidate() }
+
+    fun wake() {
+        removeCallbacks(pollRunnable)
+        postInvalidateOnAnimation()
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(pollRunnable)
+        super.onDetachedFromWindow()
+    }
 
     override fun onDraw(canvas: Canvas) {
-        if (!AudioService.tap.read(samples)) target.fill(0f)
+        val hasAudio = AudioService.tap.read(samples)
+        if (!hasAudio) target.fill(0f)
         else spectrum.compute(samples, AudioService.tap.sampleRate, target)
+        var anyNonZero = false
         for (i in 0 until BARS) {
-            level[i] = if (target[i] > level[i]) target[i] else level[i] * FALL + target[i] * (1 - FALL)
+            val next = if (target[i] > level[i]) target[i] else level[i] * FALL + target[i] * (1 - FALL)
+            level[i] = if (next < EPS) 0f else next
+            if (level[i] > 0f) anyNonZero = true
         }
 
         val cx = width / 2f
@@ -53,6 +70,9 @@ class CircleVisualizer(context: Context) : View(context) {
             val len = MIN_LEN_DP * density + level[i] * maxLen
             canvas.drawLine(cx + c * inner, cy + s * inner, cx + c * (inner + len), cy + s * (inner + len), paint)
         }
-        postInvalidateOnAnimation()
+        when {
+            hasAudio || anyNonZero -> postInvalidateOnAnimation()
+            AudioService.isRunning -> postDelayed(pollRunnable, IDLE_POLL_MS)
+        }
     }
 }

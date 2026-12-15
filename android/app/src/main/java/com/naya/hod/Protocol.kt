@@ -18,7 +18,8 @@ object Protocol {
         }.toMap()
         val id = q["id"]?.takeIf { it.matches(Regex("[0-9a-fA-F]{8}")) }?.lowercase() ?: return null
         val key = q["key"]?.takeIf { it.matches(Regex("[0-9a-fA-F]{64}")) }?.lowercase()
-        val name = q["name"]?.takeIf { it.isNotEmpty() }?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+        val name = q["name"]?.takeIf { it.isNotEmpty() }
+            ?.let { runCatching { URLDecoder.decode(it.replace("+", "%2B"), "UTF-8") }.getOrNull() }
         return Link(id, key, name)
     }
 
