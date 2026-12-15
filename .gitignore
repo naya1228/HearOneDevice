@@ -40,5 +40,8 @@ key.properties
 Thumbs.db
 
 # Claude Code (로컬 전용 — settings/hook, 인수인계 change-log)
-# 루트 CLAUDE.md는 의도적으로 추적 유지
+# 루트 CLAUDE.md(@AGENTS.md)는 의도적으로 추적 유지
 .claude/
+
+# 코드 리뷰 미수정 보안 약점 (로컬 전용 — 고친 뒤 일반 리뷰나 커밋 메시지에 반영)
+docs/reviews/private/
