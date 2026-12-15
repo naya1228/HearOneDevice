@@ -7,14 +7,14 @@ on:
 
 jobs:
   build-android:
-    # 순서: APK → Windows → Linux. 릴리스(설명 포함)는 여기서 만듦
+    # 순서: APK(초안 릴리스) → Windows → Linux → 공개(publish)
     # 서명 열쇠 Secrets는 이 환경에만 있음
     environment: apk-build
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # 태그가 버전 커밋보다 앞 커밋에 붙으면, 옛 코드가 새 이름으로 나가 폰이 계속 업데이트를 띄움 (v0.4.3)
       - name: Check tag matches app versions
@@ -31,10 +31,14 @@ jobs:
           exit $fail
 
       # gradle-daemon-jvm.properties가 JetBrains JDK 25를 요구함
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: jetbrains
           java-version: 25
+
+      - name: Test Android
+        working-directory: android
+        run: ./gradlew test
 
       - name: Decode signing key
         env:
@@ -50,11 +54,12 @@ jobs:
           HOD_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew assembleRelease
 
-      - name: Create release with APK
+      - name: Create draft release with APK
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp android/app/build/outputs/apk/release/app-release.apk "HearOneDevice_${GITHUB_REF_NAME#v}.apk"
+          apk="HearOneDevice_${GITHUB_REF_NAME#v}.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "$apk"
           cat > notes.md <<'NOTES'
           ## 설치 방법
 
@@ -76,23 +81,28 @@ jobs:
           PC 소리를 블루투스(BLE)로 폰에 보냅니다. 인터넷·Wi-Fi가 필요 없습니다.
           QR에 실린 열쇠로 확인한 폰에만 소리를 잠가서 보냅니다.
           NOTES
-          gh release create "$GITHUB_REF_NAME" "HearOneDevice_${GITHUB_REF_NAME#v}.apk" \
-            --title "HearOneDevice $GITHUB_REF_NAME" --notes-file notes.md
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$apk" --clobber
+            gh release edit "$GITHUB_REF_NAME" --title "HearOneDevice $GITHUB_REF_NAME" --notes-file notes.md --draft
+          else
+            gh release create "$GITHUB_REF_NAME" "$apk" \
+              --title "HearOneDevice $GITHUB_REF_NAME" --notes-file notes.md --draft
+          fi
 
   build-windows:
-    # 릴리스는 build-android가 만듦. tauri-action은 있는 릴리스에 파일만 붙임
+    # 초안 릴리스는 build-android가 만듦. tauri-action은 있는 초안 릴리스에 파일만 붙임
     needs: build-android
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: './src-tauri -> target'
 
@@ -102,7 +112,7 @@ jobs:
         run: cargo test
         working-directory: src-tauri
 
-      - uses: tauri-apps/tauri-action@v0
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # 자동 업데이트 파일 서명 (공개키는 tauri.conf.json의 plugins.updater.pubkey)
@@ -112,7 +122,7 @@ jobs:
           tauriScript: bun tauri
           tagName: ${{ github.ref_name }}
           releaseName: 'HearOneDevice ${{ github.ref_name }}'
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
 
   build-linux:
@@ -122,7 +132,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install system dependencies
         run: |
@@ -136,17 +146,21 @@ jobs:
             libdbus-1-dev \
             libopus-dev
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: './src-tauri -> target'
 
       - run: bun install --frozen-lockfile
 
-      - uses: tauri-apps/tauri-action@v0
+      - name: Test
+        run: cargo test
+        working-directory: src-tauri
+
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # 자동 업데이트 파일 서명 (공개키는 tauri.conf.json의 plugins.updater.pubkey)
@@ -156,5 +170,16 @@ jobs:
           tauriScript: bun tauri
           tagName: ${{ github.ref_name }}
           releaseName: 'HearOneDevice ${{ github.ref_name }}'
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
+
+  publish:
+    needs: build-linux
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false

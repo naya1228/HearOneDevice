@@ -9,6 +9,32 @@ import TinyLayout from "./layouts/TinyLayout";
 import { useUpdate } from "./useUpdate";
 
 const STATUS_REFRESH_MS = 1000;
+const TINY_QUERY = "(max-height: 219px), (max-width: 279px)";
+const PORTRAIT_QUERY = "(orientation: portrait)";
+
+type LayoutMode = "tiny" | "portrait" | "landscape";
+
+function readLayoutMode(): LayoutMode {
+  if (window.matchMedia(TINY_QUERY).matches) return "tiny";
+  if (window.matchMedia(PORTRAIT_QUERY).matches) return "portrait";
+  return "landscape";
+}
+
+function useLayoutMode(): LayoutMode {
+  const [mode, setMode] = useState<LayoutMode>(readLayoutMode);
+  useEffect(() => {
+    const tiny = window.matchMedia(TINY_QUERY);
+    const portrait = window.matchMedia(PORTRAIT_QUERY);
+    const onChange = () => setMode(readLayoutMode());
+    tiny.addEventListener("change", onChange);
+    portrait.addEventListener("change", onChange);
+    return () => {
+      tiny.removeEventListener("change", onChange);
+      portrait.removeEventListener("change", onChange);
+    };
+  }, []);
+  return mode;
+}
 
 // docs/FEATURES.md: PC 화면
 function App() {
@@ -17,19 +43,42 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const update = useUpdate();
+  const mode = useLayoutMode();
 
   useEffect(() => {
-    invoke<CodecInfo[]>("codecs").then(setCodecs);
+    let cancelled = false;
+    invoke<CodecInfo[]>("codecs")
+      .then((list) => {
+        if (!cancelled) setCodecs(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
-    const refresh = () => invoke<Status>("sharing_status").then(setStatus);
-    refresh();
-    const id = setInterval(refresh, STATUS_REFRESH_MS);
-    return () => clearInterval(id);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = () => {
+      invoke<Status>("sharing_status")
+        .then((next) => {
+          if (!cancelled) setStatus(next);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled) timer = setTimeout(poll, STATUS_REFRESH_MS);
+        });
+    };
+    poll();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
   }, []);
 
   const toggle = async () => {
+    if (busy || update.installing) return;
     setError("");
     setBusy(true);
     try {
@@ -52,20 +101,18 @@ function App() {
     }
   };
 
-  const props: LayoutProps = { status, codecs, busy, error, onToggle: toggle, onCodecChange: changeCodec, update };
-  return (
-    <>
-      <div className="landscape:hidden tiny:hidden">
-        <PortraitLayout {...props} />
-      </div>
-      <div className="portrait:hidden tiny:hidden">
-        <LandscapeLayout {...props} />
-      </div>
-      <div className="hidden tiny:block">
-        <TinyLayout {...props} />
-      </div>
-    </>
-  );
+  const props: LayoutProps = {
+    status,
+    codecs,
+    busy: busy || update.installing,
+    error,
+    onToggle: toggle,
+    onCodecChange: changeCodec,
+    update,
+  };
+  if (mode === "tiny") return <TinyLayout {...props} />;
+  if (mode === "portrait") return <PortraitLayout {...props} />;
+  return <LandscapeLayout {...props} />;
 }
 
 export default App;

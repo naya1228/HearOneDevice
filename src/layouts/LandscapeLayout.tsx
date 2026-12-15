@@ -11,7 +11,7 @@ function LandscapeLayout({ status, codecs, busy, error, onToggle, onCodecChange,
   return (
     <main className="flex flex-col items-center justify-center gap-8 p-6 pb-[calc(1.5rem+5vh)] min-h-dvh">
       <header className="flex flex-col items-center text-center short:hidden">
-        <img className="w-40" src="sharing.svg" />
+        <img className="w-40" src="sharing.svg" alt="" />
         <h1 className="text-white text-4xl font-bold mt-2">HearOneDevice</h1>
         <p className="text-gray-500 mt-1">PC 소리를 블루투스로 폰에 보냅니다</p>
         <p className="text-gray-600 text-sm mt-1">이 PC 이름: {status.name}</p>
@@ -22,7 +22,7 @@ function LandscapeLayout({ status, codecs, busy, error, onToggle, onCodecChange,
         <div className="flex flex-col justify-between flex-1 min-w-0">
           <StatusLine running={status.running} listeners={status.listeners} />
           <div className="flex flex-col gap-1">
-            <CodecSelect codecs={codecs} value={status.codec} onChange={onCodecChange} />
+            <CodecSelect codecs={codecs} value={status.codec} onChange={onCodecChange} ariaLabel="코덱" />
             <CodecWarning codecs={codecs} value={status.codec} />
           </div>
           <ShareButton running={status.running} busy={busy} onClick={onToggle} />

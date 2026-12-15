@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
@@ -15,13 +15,31 @@ export function useUpdate(): UpdateState {
   const [update, setUpdate] = useState<Update | null>(null);
   const [installing, setInstalling] = useState(false);
   const [error, setError] = useState("");
+  const installingRef = useRef(false);
+  const updateRef = useRef<Update | null>(null);
 
   useEffect(() => {
-    check().then(setUpdate).catch(() => {});
+    let cancelled = false;
+    check()
+      .then((u) => {
+        if (cancelled) {
+          u?.close().catch(() => {});
+          return;
+        }
+        updateRef.current = u;
+        setUpdate(u);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      updateRef.current?.close().catch(() => {});
+      updateRef.current = null;
+    };
   }, []);
 
   const install = async () => {
-    if (!update) return;
+    if (!update || installingRef.current) return;
+    installingRef.current = true;
     setError("");
     setInstalling(true);
     try {
@@ -30,6 +48,7 @@ export function useUpdate(): UpdateState {
       await relaunch();
     } catch (e) {
       setError(String(e));
+      installingRef.current = false;
       setInstalling(false);
     }
   };
